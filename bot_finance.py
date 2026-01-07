@@ -2,12 +2,11 @@
 import os
 import re
 import time
-import json
 import logging
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -57,7 +56,7 @@ logging.getLogger("urllib3").setLevel(logging.WARNING)
 log = logging.getLogger("GOLD_BOT")
 
 # ==========================================================
-# HTTP SESSIONS
+# HTTP SESSIONS (retry + keepalive)
 # ==========================================================
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -88,7 +87,7 @@ WEB = make_session(total=3, backoff=0.6)
 TG_HTTP = make_session(total=3, backoff=0.5)
 
 # ==========================================================
-# SOURCES (official/uy tín)
+# SOURCES (official / uy tín)
 # ==========================================================
 SJC_BIEUDO_URL = "https://sjc.com.vn/bieu-do-gia-vang"
 DOJI_URL = "https://giavang.doji.vn/"
@@ -96,8 +95,8 @@ PNJ_API = "https://edge-api.pnj.io/ecom-frontend/v3/get-gold-price"
 PNJ_WEB = "https://www.giavang.pnj.com.vn/"
 BTMC_URL = "https://btmc.vn/"
 
-INSTR_BAR = "bar_sjc"
-INSTR_RING = "ring_9999"
+INSTR_BAR = "bar_sjc"     # Vàng miếng SJC
+INSTR_RING = "ring_9999"  # Nhẫn 9999
 
 @dataclass
 class PriceQuote:
@@ -137,12 +136,6 @@ def fmt_vnd(n: int) -> str:
 
 def is_reasonable_luong(n: int) -> bool:
     return 50_000_000 <= n <= 300_000_000
-
-def median_int(values: List[int]) -> int:
-    s = sorted(values)
-    n = len(s)
-    m = n // 2
-    return s[m] if n % 2 else (s[m - 1] + s[m]) // 2
 
 # ==========================================================
 # TELEGRAM API
@@ -185,7 +178,7 @@ def tg_answer_callback(cq_id: str, text: str = "") -> None:
     tg_call("answerCallbackQuery", payload={"callback_query_id": cq_id, "text": text}, read_timeout=15)
 
 # ==========================================================
-# UI (chia rõ mục)
+# UI
 # ==========================================================
 def kb_main() -> dict:
     return {
@@ -195,16 +188,19 @@ def kb_main() -> dict:
                 {"text": "💍 Nhẫn 9999", "callback_data": "RING"},
             ],
             [
-                {"text": "📊 Cả 2", "callback_data": "ALL"},
+                {"text": "📋 Cả 2", "callback_data": "ALL"},
                 {"text": "🔄 Làm mới", "callback_data": "REFRESH"},
             ],
         ]
     }
 
 # ==========================================================
-# FETCHERS
+# FETCHERS (official / uy tín)
 # ==========================================================
 def fetch_sjc_bar_hcm() -> Optional[PriceQuote]:
+    """
+    SJC official: nghìn đồng/lượng (vd 155,100 => 155100 * 1000)
+    """
     try:
         r = WEB.get(SJC_BIEUDO_URL, timeout=WEB_TIMEOUT)
         txt = strip_html(r.text)
@@ -229,12 +225,15 @@ def fetch_sjc_bar_hcm() -> Optional[PriceQuote]:
         dm = re.search(r"NGÀY\s+(\d{2}/\d{2}/\d{4})", txt, re.I)
         updated = dm.group(1) if dm else ""
 
-        return PriceQuote("SJC", INSTR_BAR, buy, sell, updated, SJC_BIEUDO_URL)
+        return PriceQuote("SJC (HCM)", INSTR_BAR, buy, sell, updated, SJC_BIEUDO_URL)
     except Exception as e:
         log.warning(f"SJC fetch error: {e}")
         return None
 
 def fetch_doji_hcm() -> List[PriceQuote]:
+    """
+    DOJI official: nghìn/chỉ -> VND/lượng = token*1000*10
+    """
     out: List[PriceQuote] = []
     try:
         r = WEB.get(DOJI_URL, timeout=WEB_TIMEOUT)
@@ -250,7 +249,7 @@ def fetch_doji_hcm() -> List[PriceQuote]:
         section = sm.group(1) if sm else txt
 
         def token_to_luong(token: int) -> int:
-            return token * 1000 * 10  # nghìn/chỉ -> VND/lượng
+            return token * 1000 * 10
 
         m_bar = re.search(r"SJC\s*-\s*Bán\s*Lẻ\s+(\d{4,6})\s+(\d{4,6})", section, re.I)
         if m_bar:
@@ -260,7 +259,7 @@ def fetch_doji_hcm() -> List[PriceQuote]:
                 buy = token_to_luong(buy_t)
                 sell = token_to_luong(sell_t)
                 if is_reasonable_luong(buy) and is_reasonable_luong(sell):
-                    out.append(PriceQuote("DOJI", INSTR_BAR, buy, sell, updated, DOJI_URL))
+                    out.append(PriceQuote("DOJI (HCM)", INSTR_BAR, buy, sell, updated, DOJI_URL))
 
         m_ring = re.search(r"Nhẫn\s*Tròn\s*9999.*?Bán\s*Lẻ\s+(\d{4,6})\s+(\d{4,6})", section, re.I)
         if m_ring:
@@ -270,13 +269,16 @@ def fetch_doji_hcm() -> List[PriceQuote]:
                 buy = token_to_luong(buy_t)
                 sell = token_to_luong(sell_t)
                 if is_reasonable_luong(buy) and is_reasonable_luong(sell):
-                    out.append(PriceQuote("DOJI (HTV)", INSTR_RING, buy, sell, updated, DOJI_URL))
+                    out.append(PriceQuote("DOJI (Nhẫn HTV)", INSTR_RING, buy, sell, updated, DOJI_URL))
 
     except Exception as e:
         log.warning(f"DOJI fetch error: {e}")
     return out
 
 def fetch_pnj() -> List[PriceQuote]:
+    """
+    PNJ official API: nghìn/lượng -> *1000
+    """
     out: List[PriceQuote] = []
     try:
         r = WEB.get(PNJ_API, timeout=WEB_TIMEOUT)
@@ -301,10 +303,10 @@ def fetch_pnj() -> List[PriceQuote]:
                             buy = buy_t * 1000
                             sell = sell_t * 1000
                             if is_reasonable_luong(buy) and is_reasonable_luong(sell):
-                                out.append(PriceQuote("PNJ", INSTR_BAR, buy, sell, updated_text, PNJ_WEB))
+                                out.append(PriceQuote("PNJ (HCM)", INSTR_BAR, buy, sell, updated_text, PNJ_WEB))
                 break
 
-        # Ring 999.9 (nhẫn)
+        # Ring 999.9
         for loc in locations:
             name = str(loc.get("name", "")).lower()
             if "nữ trang" in name:
@@ -326,6 +328,9 @@ def fetch_pnj() -> List[PriceQuote]:
     return out
 
 def fetch_btmc() -> List[PriceQuote]:
+    """
+    BTMC official: nghìn/chỉ -> token*1000*10
+    """
     out: List[PriceQuote] = []
     try:
         r = WEB.get(BTMC_URL, timeout=WEB_TIMEOUT)
@@ -362,7 +367,7 @@ def fetch_btmc() -> List[PriceQuote]:
     return out
 
 # ==========================================================
-# AGG + CACHE
+# CACHE + COLLECT
 # ==========================================================
 CACHE: Dict[str, Any] = {"ts": 0.0, "quotes": None}
 FETCH_LOCK = threading.Lock()
@@ -394,98 +399,65 @@ def collect_all_quotes() -> Dict[str, List[PriceQuote]]:
         CACHE["quotes"] = out
         return out
 
-def reference_price(quotes: List[PriceQuote]) -> Optional[Tuple[int, int]]:
+# ==========================================================
+# MESSAGE BUILDER (RÕ - ĐẸP - MOBILE)
+# ==========================================================
+ORDER = [
+    "SJC (HCM)",
+    "DOJI (HCM)",
+    "PNJ (HCM)",
+    "BTMC",
+    "DOJI (Nhẫn HTV)",
+    "PNJ (Nhẫn 999.9)",
+    "BTMC (Nhẫn 999.9)",
+]
+
+def sort_quotes(quotes: List[PriceQuote]) -> List[PriceQuote]:
+    idx = {name: i for i, name in enumerate(ORDER)}
+    return sorted(quotes, key=lambda q: idx.get(q.source, 999))
+
+def render_source_block(q: PriceQuote) -> str:
+    # CHỈ trước - LƯỢNG sau, MUA/BÁN rõ ràng
+    updated = f"  <i>({q.updated})</i>" if q.updated else ""
+    msg = f"🏷️ <b>{q.source.upper()}</b>{updated}\n"
+    msg += "• <b>CHỈ</b>\n"
+    msg += f"  💰 MUA: <code>{fmt_vnd(q.buy_chi)}</code>  đ/chỉ\n"
+    msg += f"  💵 BÁN: <code>{fmt_vnd(q.sell_chi)}</code>  đ/chỉ\n"
+    msg += "• <b>LƯỢNG</b>\n"
+    msg += f"  💰 MUA: <code>{fmt_vnd(q.buy_luong)}</code>  đ/lượng\n"
+    msg += f"  💵 BÁN: <code>{fmt_vnd(q.sell_luong)}</code>  đ/lượng\n"
+    msg += f"🟦 <a href='{q.url}'>Nguồn</a>"
+    return msg
+
+def build_instrument_message(title: str, icon: str, quotes: List[PriceQuote]) -> str:
     if not quotes:
-        return None
-
-    # ưu tiên SJC cho vàng miếng nếu có
-    sjc = next((q for q in quotes if q.source == "SJC"), None)
-    if sjc:
-        return sjc.buy_luong, sjc.sell_luong
-
-    buys = [q.buy_luong for q in quotes if is_reasonable_luong(q.buy_luong)]
-    sells = [q.sell_luong for q in quotes if is_reasonable_luong(q.sell_luong)]
-    if not buys or not sells:
-        return None
-    return median_int(buys), median_int(sells)
-
-# ==========================================================
-# MESSAGE (CHỈ TRƯỚC - LƯỢNG SAU, chia mục rõ)
-# ==========================================================
-def sources_line(quotes: List[PriceQuote]) -> str:
-    seen: Dict[str, str] = {}
-    for q in quotes:
-        seen[q.source] = q.url
-
-    order = ["SJC", "DOJI", "DOJI (HTV)", "PNJ", "PNJ (Nhẫn 999.9)", "BTMC", "BTMC (Nhẫn 999.9)"]
-    parts = []
-    for name in order:
-        if name in seen:
-            parts.append(f"<a href='{seen[name]}'>{name}</a>")
-    if not parts:
-        parts = [f"<a href='{q.url}'>{q.source}</a>" for q in quotes[:4]]
-    return "🔗 " + " • ".join(parts)
-
-def detail_lines(quotes: List[PriceQuote]) -> str:
-    lines = []
-    for q in quotes:
-        lines.append(
-            f"• <b>{q.source}</b>\n"
-            f"  CHỈ: <code>{fmt_vnd(q.buy_chi)}</code> / <code>{fmt_vnd(q.sell_chi)}</code>\n"
-            f"  LƯỢNG: <code>{fmt_vnd(q.buy_luong)}</code> / <code>{fmt_vnd(q.sell_luong)}</code>"
+        return (
+            f"⚠️ <b>KHÔNG LẤY ĐƯỢC {title}</b>\n"
+            "Vui lòng bấm <b>Làm mới</b> sau ít phút.\n"
         )
-    return "\n".join(lines)
 
-def block(title: str, ref: Tuple[int, int], quotes: List[PriceQuote]) -> str:
-    buy, sell = ref
-    spread = sell - buy
+    quotes = sort_quotes(quotes)
 
-    msg = f"{title}\n"
+    msg = f"{icon} <b>{title}</b>\n"
     msg += f"🕒 <i>{fmt_dt()}</i>\n"
-    msg += "━━━━━━━━━━━━━━━━━━━━\n"
+    msg += "━━━━━━━━━━━━━━━━━━━━\n\n"
 
-    # CHỈ TRƯỚC
-    msg += "<b>GIÁ THAM CHIẾU</b>\n"
-    msg += f"CHỈ:  Mua <b><code>{fmt_vnd(buy//10)}</code></b>  |  Bán <b><code>{fmt_vnd(sell//10)}</code></b>\n"
-    msg += f"LƯỢNG: Mua <b><code>{fmt_vnd(buy)}</code></b>  |  Bán <b><code>{fmt_vnd(sell)}</code></b>\n"
-    msg += f"Chênh: <code>{fmt_vnd(spread)}</code> đ/lượng\n\n"
-
-    msg += "<b>THEO TỪNG NGUỒN</b>\n"
-    msg += detail_lines(quotes)
-    msg += "\n\n" + sources_line(quotes)
+    blocks = []
+    for q in quotes:
+        blocks.append(render_source_block(q))
+    msg += "\n\n──────────────\n\n".join(blocks)
     return msg
 
 def msg_bar(quotes: List[PriceQuote]) -> str:
-    if not quotes:
-        return (
-            "⚠️ <b>Không lấy được giá VÀNG MIẾNG</b>\n"
-            "Bấm <b>Làm mới</b> sau ít phút.\n\n"
-            f"🔗 <a href='{SJC_BIEUDO_URL}'>SJC</a> • <a href='{DOJI_URL}'>DOJI</a> • <a href='{PNJ_WEB}'>PNJ</a> • <a href='{BTMC_URL}'>BTMC</a>"
-        )
-    ref = reference_price(quotes)
-    if not ref:
-        return "⚠️ <b>Dữ liệu VÀNG MIẾNG chưa đủ</b>. Bấm <b>Làm mới</b>."
-    return block("🟡 <b>VÀNG MIẾNG SJC</b>", ref, quotes)
+    return build_instrument_message("VÀNG MIẾNG SJC", "🟡", quotes)
 
 def msg_ring(quotes: List[PriceQuote]) -> str:
-    if not quotes:
-        return (
-            "⚠️ <b>Không lấy được giá NHẪN 9999</b>\n"
-            "Bấm <b>Làm mới</b> sau ít phút.\n\n"
-            f"🔗 <a href='{DOJI_URL}'>DOJI</a> • <a href='{PNJ_WEB}'>PNJ</a> • <a href='{BTMC_URL}'>BTMC</a>"
-        )
-    ref = reference_price(quotes)
-    if not ref:
-        return "⚠️ <b>Dữ liệu NHẪN 9999 chưa đủ</b>. Bấm <b>Làm mới</b>."
-    return block("💍 <b>NHẪN TRÒN 9999</b>", ref, quotes)
+    return build_instrument_message("VÀNG NHẪN 9999", "💍", quotes)
 
 def msg_all(allq: Dict[str, List[PriceQuote]]) -> str:
-    return (
-        msg_bar(allq.get(INSTR_BAR, []))
-        + "\n\n"
-        + "════════════════════\n\n"
-        + msg_ring(allq.get(INSTR_RING, []))
-    )
+    bar = msg_bar(allq.get(INSTR_BAR, []))
+    ring = msg_ring(allq.get(INSTR_RING, []))
+    return bar + "\n\n" + "════════════════════" + "\n\n" + ring
 
 # ==========================================================
 # UPDATES LOOP
@@ -508,6 +480,7 @@ def handle_updates_forever() -> None:
             for upd in d.get("result", []):
                 offset = upd.get("update_id", offset)
 
+                # Buttons
                 if "callback_query" in upd:
                     cq = upd["callback_query"]
                     cid = cq.get("message", {}).get("chat", {}).get("id")
@@ -526,22 +499,24 @@ def handle_updates_forever() -> None:
                         tg_send(cid, msg_all(allq), reply_markup=kb_main())
                     continue
 
+                # Text commands
                 msg = upd.get("message", {})
                 text = (msg.get("text") or "").strip()
                 if not text:
                     continue
+
                 cid = msg["chat"]["id"]
                 cmd = text.split()[0].lower()
 
                 if cmd == "/start":
                     tg_send(cid, "Chọn loại vàng bạn muốn xem 👇", reply_markup=kb_main())
-                elif cmd in ("/mieng", "/sjc"):
+                elif cmd in ("/mieng", "/sjc", "/vangmieng"):
                     allq = collect_all_quotes()
                     tg_send(cid, msg_bar(allq.get(INSTR_BAR, [])), reply_markup=kb_main())
-                elif cmd in ("/nhan", "/nhan9999"):
+                elif cmd in ("/nhan", "/nhan9999", "/ring"):
                     allq = collect_all_quotes()
                     tg_send(cid, msg_ring(allq.get(INSTR_RING, [])), reply_markup=kb_main())
-                elif cmd in ("/all", "/vang"):
+                elif cmd in ("/all", "/vang", "/gold"):
                     allq = collect_all_quotes()
                     tg_send(cid, msg_all(allq), reply_markup=kb_main())
                 else:
