@@ -6,10 +6,9 @@ import json
 import logging
 import threading
 import signal
-import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -19,22 +18,26 @@ from flask import Flask
 # ==========================================================
 # CONFIG
 # ==========================================================
-TELEGRAM_BOT_TOKEN = "8086252593:AAHrzxIVxZ3J-P6R6_IfrM1tyNcthuKsroU"
+# Giữ nguyên token theo yêu cầu test (khuyến nghị đưa vào ENV khi chạy thật)
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "8086252593:AAHrzxIVxZ3J-P6R6_IfrM1tyNcthuKsroU")
 PORT = int(os.environ.get("PORT", 10000))
 
-# Auto features
+# Features
 HOURLY_ENABLED = True
 ALERTS_ENABLED = True
 DAILY_SUMMARY_ENABLED = True
 
-# Schedule time (VN)
+# Schedule (VN time)
 DAILY_OPEN_HOUR = 8
 DAILY_CLOSE_HOUR = 17
+DAILY_WINDOW_MINUTES = 5   # cho phép trễ 0-5 phút vẫn gửi
 
-# Monitor interval
+# Intervals
 ALERT_POLL_SECONDS = 180
+WEB_TIMEOUT = 25
+CACHE_TTL = 15
 
-# Thresholds
+# Thresholds (VND/lượng) – dùng giá BÁN để cảnh báo
 THRESHOLD_BAR_SELL = 800_000
 THRESHOLD_RING_SELL = 800_000
 
@@ -42,19 +45,13 @@ THRESHOLD_RING_SELL = 800_000
 TG_CONNECT_TIMEOUT = 10
 TG_READ_TIMEOUT = 35
 UPDATES_LONGPOLL = 35
-WEB_TIMEOUT = 25
-CACHE_TTL = 15
 
-# Heartbeat & Health
-HEARTBEAT_INTERVAL_SEC = 600  # 10 phút
-HEALTH_CHECK_INTERVAL_SEC = 60
-
-# Storage
+# Storage (Render: muốn lưu bền qua restart cần Persistent Disk)
 SUBSCRIBERS_FILE = "gold_subscribers.json"
 STATE_FILE = "gold_state.json"
 
 # ==========================================================
-# TIMEZONE
+# TIMEZONE (no tzdata required)
 # ==========================================================
 try:
     from zoneinfo import ZoneInfo
@@ -92,21 +89,6 @@ log = logging.getLogger("GOLD_BOT")
 # GLOBALS
 # ==========================================================
 shutdown_event = threading.Event()
-last_activity = {"time": datetime.now(), "type": "startup"}
-bot_stats = {
-    "start_time": datetime.now(),
-    "fetch_success": 0,
-    "fetch_fail": 0,
-    "telegram_sent": 0,
-    "telegram_failed": 0,
-    "updates_processed": 0,
-    "alerts_sent": 0,
-}
-
-def update_activity(activity_type: str):
-    """Cập nhật thời gian hoạt động cuối"""
-    last_activity["time"] = datetime.now()
-    last_activity["type"] = activity_type
 
 # ==========================================================
 # HTTP SESSIONS
@@ -142,14 +124,14 @@ TG_HTTP = make_session(total=3, backoff=0.5)
 # ==========================================================
 # SOURCES
 # ==========================================================
-SJC_BIEUDO_URL = "https://sjc.com.vn/bieu-do-gia-vang"
+SJC_URL = "https://sjc.com.vn/bieu-do-gia-vang"
 DOJI_URL = "https://giavang.doji.vn/"
 PNJ_API = "https://edge-api.pnj.io/ecom-frontend/v3/get-gold-price"
 PNJ_WEB = "https://www.giavang.pnj.com.vn/"
 BTMC_URL = "https://btmc.vn/"
 
-INSTR_BAR = "bar_sjc"
-INSTR_RING = "ring_9999"
+INSTR_BAR = "bar_sjc"      # vàng miếng SJC
+INSTR_RING = "ring_9999"   # nhẫn 9999/999.9
 
 @dataclass
 class PriceQuote:
@@ -174,8 +156,7 @@ class PriceQuote:
 def strip_html(html: str) -> str:
     html = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.S | re.I)
     html = re.sub(r"<[^>]+>", " ", html)
-    html = re.sub(r"\s+", " ", html).strip()
-    return html
+    return re.sub(r"\s+", " ", html).strip()
 
 def digits_only(s: str) -> str:
     return re.sub(r"[^\d]", "", s or "")
@@ -200,32 +181,32 @@ def load_json(path: str, default: Any) -> Any:
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
-    except Exception as e:
-        log.warning(f"Load JSON error {path}: {e}")
+    except Exception:
+        pass
     return default
 
-def save_json(path: str, data: Any) -> None:
+def save_json(path: str, data: Any):
     try:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
     except Exception as e:
-        log.error(f"Save JSON error {path}: {e}")
+        log.error(f"Save error: {e}")
 
-def get_subs() -> Dict[str, Any]:
+def get_subs() -> Dict:
     return load_json(SUBSCRIBERS_FILE, {"subs": {}})
 
-def set_subs(d: Dict[str, Any]) -> None:
+def set_subs(d: Dict):
     save_json(SUBSCRIBERS_FILE, d)
 
-def subscribe(chat_id: Any) -> None:
+def subscribe(chat_id: Any):
     with _io_lock:
         d = get_subs()
         d.setdefault("subs", {})[str(chat_id)] = {"enabled": True, "since": fmt_dt()}
         set_subs(d)
 
-def unsubscribe(chat_id: Any) -> None:
+def unsubscribe(chat_id: Any):
     with _io_lock:
         d = get_subs()
         if str(chat_id) in d.get("subs", {}):
@@ -234,20 +215,19 @@ def unsubscribe(chat_id: Any) -> None:
 
 def list_subscribers() -> List[int]:
     d = get_subs()
-    subs = d.get("subs", {})
     out = []
-    for cid_str, meta in subs.items():
+    for cid_str, meta in d.get("subs", {}).items():
         if meta.get("enabled"):
             try:
                 out.append(int(cid_str))
             except Exception:
-                continue
+                pass
     return out
 
-def get_state() -> Dict[str, Any]:
+def get_state() -> Dict:
     return load_json(STATE_FILE, {})
 
-def set_state(s: Dict[str, Any]) -> None:
+def set_state(s: Dict):
     save_json(STATE_FILE, s)
 
 # ==========================================================
@@ -256,39 +236,26 @@ def set_state(s: Dict[str, Any]) -> None:
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
 def tg_call(method: str, *, params: Optional[Dict] = None, payload: Optional[Dict] = None,
-            read_timeout: int = TG_READ_TIMEOUT, max_retries: int = 3) -> Dict:
+            read_timeout: int = TG_READ_TIMEOUT) -> Dict:
     url = f"{TG_API}/{method}"
     timeout = (TG_CONNECT_TIMEOUT, read_timeout)
-    
-    for attempt in range(max_retries):
+    try:
+        if payload is not None:
+            r = TG_HTTP.post(url, json=payload, params=params, timeout=timeout)
+        else:
+            r = TG_HTTP.get(url, params=params, timeout=timeout)
+        # Telegram có thể trả 200 nhưng ok:false → luôn parse json
         try:
-            if payload is not None:
-                r = TG_HTTP.post(url, json=payload, params=params, timeout=timeout)
-            else:
-                r = TG_HTTP.get(url, params=params, timeout=timeout)
-            
-            result = r.json()
-            update_activity("telegram_call")
-            return result
-            
-        except requests.exceptions.Timeout:
-            if attempt < max_retries - 1:
-                log.warning(f"⏱️ Telegram timeout (attempt {attempt+1}/{max_retries})")
-                time.sleep(2 ** attempt)
-            else:
-                return {"ok": False, "description": "Timeout"}
-        except Exception as e:
-            if attempt < max_retries - 1:
-                log.warning(f"⚠️ Telegram error (attempt {attempt+1}/{max_retries}): {e}")
-                time.sleep(2 ** attempt)
-            else:
-                return {"ok": False, "description": str(e)}
-    
-    return {"ok": False, "description": "Max retries exceeded"}
+            return r.json()
+        except Exception:
+            return {"ok": False, "description": f"Non-JSON response: {r.text[:300]}"}
+    except requests.exceptions.Timeout:
+        return {"ok": False, "description": "Timeout"}
+    except Exception as e:
+        return {"ok": False, "description": str(e)}
 
-def tg_send(chat_id: Any, text: str, reply_markup: Optional[dict] = None, max_retries: int = 3) -> bool:
+def tg_send(chat_id: Any, text: str, reply_markup: Optional[dict] = None) -> bool:
     chunks = [text[i:i+3900] for i in range(0, len(text), 3900)] or [""]
-    
     for chunk in chunks:
         payload = {
             "chat_id": chat_id,
@@ -298,20 +265,13 @@ def tg_send(chat_id: Any, text: str, reply_markup: Optional[dict] = None, max_re
         }
         if reply_markup:
             payload["reply_markup"] = reply_markup
-        
-        d = tg_call("sendMessage", payload=payload, read_timeout=25, max_retries=max_retries)
-        
+        d = tg_call("sendMessage", payload=payload, read_timeout=25)
         if not d.get("ok"):
-            log.error(f"❌ Telegram send failed: {d.get('error_code')} | {d.get('description')}")
-            bot_stats["telegram_failed"] += 1
+            log.error(f"❌ Telegram send failed: {d}")
             return False
-        else:
-            bot_stats["telegram_sent"] += 1
-            update_activity("telegram_sent")
-    
     return True
 
-def tg_answer_callback(cq_id: str, text: str = "") -> None:
+def tg_answer_callback(cq_id: str, text: str = ""):
     tg_call("answerCallbackQuery", payload={"callback_query_id": cq_id, "text": text}, read_timeout=15)
 
 # ==========================================================
@@ -335,10 +295,14 @@ def kb_main() -> dict:
 # FETCHERS
 # ==========================================================
 def fetch_sjc_bar_hcm() -> Optional[PriceQuote]:
+    """
+    SJC chính thức – bảng giá theo khu vực.
+    """
     try:
-        r = WEB.get(SJC_BIEUDO_URL, timeout=WEB_TIMEOUT)
+        r = WEB.get(SJC_URL, timeout=WEB_TIMEOUT)
         txt = strip_html(r.text)
 
+        # Tìm dòng HCM với 2 cột mua/bán dạng 156.100.000
         m = re.search(
             r"Hồ\s*Chí\s*Minh\s+(\d{1,3}(?:[,.]\d{3})+)\s+.*?\s+(\d{1,3}(?:[,.]\d{3})+)",
             txt, re.I
@@ -348,26 +312,26 @@ def fetch_sjc_bar_hcm() -> Optional[PriceQuote]:
 
         buy_k = parse_num_token(m.group(1))
         sell_k = parse_num_token(m.group(2))
-        if not buy_k or not sell_k:
+        if not (buy_k and sell_k):
             return None
 
-        buy = buy_k * 1000
-        sell = sell_k * 1000
+        buy, sell = buy_k * 1000, sell_k * 1000
         if not (is_reasonable_luong(buy) and is_reasonable_luong(sell)):
             return None
 
-        dm = re.search(r"NGÀY\s+(\d{2}/\d{2}/\d{4})", txt, re.I)
+        dm = re.search(r"(\d{2}/\d{2}/\d{4})", txt)
         updated = dm.group(1) if dm else ""
+        return PriceQuote("SJC (HCM)", INSTR_BAR, buy, sell, updated, SJC_URL)
 
-        bot_stats["fetch_success"] += 1
-        update_activity("fetch_success")
-        return PriceQuote("SJC (HCM)", INSTR_BAR, buy, sell, updated, SJC_BIEUDO_URL)
     except Exception as e:
-        log.warning(f"⚠️ SJC fetch error: {e}")
-        bot_stats["fetch_fail"] += 1
+        log.warning(f"SJC error: {e}")
         return None
 
 def fetch_doji_hcm() -> List[PriceQuote]:
+    """
+    DOJI – cố gắng parse khu vực HCM.
+    Giá thường dạng 15610 (=> 156.100.000) nên *10000 để ra VND/lượng.
+    """
     out: List[PriceQuote] = []
     try:
         r = WEB.get(DOJI_URL, timeout=WEB_TIMEOUT)
@@ -376,95 +340,96 @@ def fetch_doji_hcm() -> List[PriceQuote]:
         um = re.search(r"Cập\s*nh\w*\s*lúc:\s*([0-9]{1,2}:[0-9]{2}\s+\d{2}/\d{2}/\d{4})", txt, re.I)
         updated = um.group(1) if um else ""
 
-        sm = re.search(
-            r"Bảng\s*giá\s*tại\s*Hồ\s*Chí\s*Minh(.*?)(Bảng\s*giá\s*tại|$)",
-            txt, re.I | re.S
-        )
+        sm = re.search(r"Bảng\s*giá\s*tại\s*Hồ\s*Chí\s*Minh(.*?)(Bảng\s*giá\s*tại|$)", txt, re.I | re.S)
         section = sm.group(1) if sm else txt
 
-        def token_to_luong(token: int) -> int:
-            return token * 1000 * 10
+        def to_luong(t: int) -> int:
+            return t * 10000
 
+        # Vàng miếng SJC
         m_bar = re.search(r"SJC\s*-\s*Bán\s*Lẻ\s+(\d{4,6})\s+(\d{4,6})", section, re.I)
         if m_bar:
             buy_t = parse_num_token(m_bar.group(1))
             sell_t = parse_num_token(m_bar.group(2))
             if buy_t and sell_t:
-                buy = token_to_luong(buy_t)
-                sell = token_to_luong(sell_t)
+                buy, sell = to_luong(buy_t), to_luong(sell_t)
                 if is_reasonable_luong(buy) and is_reasonable_luong(sell):
                     out.append(PriceQuote("DOJI (HCM)", INSTR_BAR, buy, sell, updated, DOJI_URL))
 
+        # Nhẫn tròn 9999
         m_ring = re.search(r"Nhẫn\s*Tròn\s*9999.*?Bán\s*Lẻ\s+(\d{4,6})\s+(\d{4,6})", section, re.I)
         if m_ring:
             buy_t = parse_num_token(m_ring.group(1))
             sell_t = parse_num_token(m_ring.group(2))
             if buy_t and sell_t:
-                buy = token_to_luong(buy_t)
-                sell = token_to_luong(sell_t)
+                buy, sell = to_luong(buy_t), to_luong(sell_t)
                 if is_reasonable_luong(buy) and is_reasonable_luong(sell):
                     out.append(PriceQuote("DOJI (Nhẫn HTV)", INSTR_RING, buy, sell, updated, DOJI_URL))
 
-        if out:
-            bot_stats["fetch_success"] += 1
-            update_activity("fetch_success")
     except Exception as e:
-        log.warning(f"⚠️ DOJI fetch error: {e}")
-        bot_stats["fetch_fail"] += 1
+        log.warning(f"DOJI error: {e}")
+
     return out
 
 def fetch_pnj() -> List[PriceQuote]:
+    """
+    PNJ API – JSON.
+    """
     out: List[PriceQuote] = []
     try:
         r = WEB.get(PNJ_API, timeout=WEB_TIMEOUT)
         if r.status_code != 200:
             return out
+
         data = r.json()
-        updated_text = str(data.get("updated_text") or "").strip()
-        locations = data.get("locations") or []
+        updated = str(data.get("updated_text") or data.get("updatedText") or "").strip()
+
+        locations = data.get("locations") or data.get("data", {}).get("locations") or []
 
         def is_hcm(name: str) -> bool:
             n = (name or "").lower()
-            return any(k in n for k in ("tphcm", "tp.hcm", "tp hcm", "hồ chí minh", "ho chi minh", "hcm"))
+            return any(k in n for k in ("tphcm", "tp.hcm", "hồ chí minh", "hcm"))
 
+        # Bar SJC tại HCM
         for loc in locations:
             if is_hcm(str(loc.get("name", ""))):
-                for gt in (loc.get("gold_type") or []):
+                for gt in (loc.get("gold_type") or loc.get("goldTypes") or []):
                     if str(gt.get("name", "")).strip().upper() == "SJC":
-                        buy_t = parse_num_token(str(gt.get("gia_mua", "")))
-                        sell_t = parse_num_token(str(gt.get("gia_ban", "")))
+                        buy_t = parse_num_token(str(gt.get("gia_mua") or gt.get("buy") or ""))
+                        sell_t = parse_num_token(str(gt.get("gia_ban") or gt.get("sell") or ""))
                         if buy_t and sell_t:
-                            buy = buy_t * 1000
-                            sell = sell_t * 1000
+                            buy, sell = buy_t * 1000, sell_t * 1000
                             if is_reasonable_luong(buy) and is_reasonable_luong(sell):
-                                out.append(PriceQuote("PNJ (HCM)", INSTR_BAR, buy, sell, updated_text, PNJ_WEB))
+                                out.append(PriceQuote("PNJ (HCM)", INSTR_BAR, buy, sell, updated, PNJ_WEB))
                 break
 
+        # Ring 9999/999.9 (tìm rộng)
+        ring_found = False
         for loc in locations:
-            name = str(loc.get("name", "")).lower()
-            if "nữ trang" in name:
-                for gt in (loc.get("gold_type") or []):
-                    n = str(gt.get("name", "")).lower()
-                    if "nhẫn" in n and ("999.9" in n or "9999" in n):
-                        buy_t = parse_num_token(str(gt.get("gia_mua", "")))
-                        sell_t = parse_num_token(str(gt.get("gia_ban", "")))
-                        if buy_t and sell_t:
-                            buy = buy_t * 1000
-                            sell = sell_t * 1000
-                            if is_reasonable_luong(buy) and is_reasonable_luong(sell):
-                                out.append(PriceQuote("PNJ (Nhẫn 999.9)", INSTR_RING, buy, sell, updated_text, PNJ_WEB))
-                        break
+            for gt in (loc.get("gold_type") or loc.get("goldTypes") or []):
+                n = str(gt.get("name", "")).lower()
+                if "nhẫn" in n and ("9999" in n or "999.9" in n or "999,9" in n):
+                    buy_t = parse_num_token(str(gt.get("gia_mua") or gt.get("buy") or ""))
+                    sell_t = parse_num_token(str(gt.get("gia_ban") or gt.get("sell") or ""))
+                    if buy_t and sell_t:
+                        buy, sell = buy_t * 1000, sell_t * 1000
+                        if is_reasonable_luong(buy) and is_reasonable_luong(sell):
+                            out.append(PriceQuote("PNJ (Nhẫn 999.9)", INSTR_RING, buy, sell, updated, PNJ_WEB))
+                            ring_found = True
+                            break
+            if ring_found:
                 break
 
-        if out:
-            bot_stats["fetch_success"] += 1
-            update_activity("fetch_success")
     except Exception as e:
-        log.warning(f"⚠️ PNJ fetch error: {e}")
-        bot_stats["fetch_fail"] += 1
+        log.warning(f"PNJ error: {e}")
+
     return out
 
 def fetch_btmc() -> List[PriceQuote]:
+    """
+    BTMC (Bảo Tín Minh Châu) – parse web.
+    Giá thường dạng 15610 → *10000 => 156.100.000
+    """
     out: List[PriceQuote] = []
     try:
         r = WEB.get(BTMC_URL, timeout=WEB_TIMEOUT)
@@ -473,16 +438,15 @@ def fetch_btmc() -> List[PriceQuote]:
         um = re.search(r"Cập\s*nhật\s*lúc\s+(\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2})", txt, re.I)
         updated = um.group(1) if um else ""
 
-        def token_to_luong(token: int) -> int:
-            return token * 1000 * 10
+        def to_luong(t: int) -> int:
+            return t * 10000
 
         m_bar = re.search(r"VÀNG\s*MIẾNG\s*SJC.*?\(24k\)\s+(\d{4,6})\s+(\d{4,6})", txt, re.I | re.S)
         if m_bar:
             buy_t = parse_num_token(m_bar.group(1))
             sell_t = parse_num_token(m_bar.group(2))
             if buy_t and sell_t:
-                buy = token_to_luong(buy_t)
-                sell = token_to_luong(sell_t)
+                buy, sell = to_luong(buy_t), to_luong(sell_t)
                 if is_reasonable_luong(buy) and is_reasonable_luong(sell):
                     out.append(PriceQuote("BTMC", INSTR_BAR, buy, sell, updated, BTMC_URL))
 
@@ -491,55 +455,52 @@ def fetch_btmc() -> List[PriceQuote]:
             buy_t = parse_num_token(m_ring.group(1))
             sell_t = parse_num_token(m_ring.group(2))
             if buy_t and sell_t:
-                buy = token_to_luong(buy_t)
-                sell = token_to_luong(sell_t)
+                buy, sell = to_luong(buy_t), to_luong(sell_t)
                 if is_reasonable_luong(buy) and is_reasonable_luong(sell):
                     out.append(PriceQuote("BTMC (Nhẫn 999.9)", INSTR_RING, buy, sell, updated, BTMC_URL))
 
-        if out:
-            bot_stats["fetch_success"] += 1
-            update_activity("fetch_success")
     except Exception as e:
-        log.warning(f"⚠️ BTMC fetch error: {e}")
-        bot_stats["fetch_fail"] += 1
+        log.warning(f"BTMC error: {e}")
+
     return out
 
 # ==========================================================
 # CACHE + COLLECT
 # ==========================================================
-CACHE: Dict[str, Any] = {"ts": 0.0, "quotes": None}
+CACHE = {"ts": 0.0, "quotes": None}
 FETCH_LOCK = threading.Lock()
 
-def collect_all_quotes() -> Dict[str, List[PriceQuote]]:
+def collect_all_quotes(force: bool = False) -> Dict[str, List[PriceQuote]]:
     ts = time.time()
-    if CACHE["quotes"] and (ts - CACHE["ts"] < CACHE_TTL):
+    if (not force) and CACHE["quotes"] and (ts - CACHE["ts"] < CACHE_TTL):
         return CACHE["quotes"]
 
     with FETCH_LOCK:
         bar: List[PriceQuote] = []
         ring: List[PriceQuote] = []
 
-        q_sjc = fetch_sjc_bar_hcm()
-        if q_sjc:
-            bar.append(q_sjc)
+        q = fetch_sjc_bar_hcm()
+        if q:
+            bar.append(q)
 
-        for q in fetch_doji_hcm():
-            (bar if q.instrument == INSTR_BAR else ring).append(q)
+        for x in fetch_doji_hcm():
+            (bar if x.instrument == INSTR_BAR else ring).append(x)
 
-        for q in fetch_pnj():
-            (bar if q.instrument == INSTR_BAR else ring).append(q)
+        for x in fetch_pnj():
+            (bar if x.instrument == INSTR_BAR else ring).append(x)
 
-        for q in fetch_btmc():
-            (bar if q.instrument == INSTR_BAR else ring).append(q)
+        for x in fetch_btmc():
+            (bar if x.instrument == INSTR_BAR else ring).append(x)
 
         out = {INSTR_BAR: bar, INSTR_RING: ring}
         CACHE["ts"] = ts
         CACHE["quotes"] = out
-        log.info(f"✅ Collected {len(bar)} bar + {len(ring)} ring quotes")
+
+        log.info(f"✅ Collected {len(bar)} bar + {len(ring)} ring")
         return out
 
 # ==========================================================
-# PICK PRIMARY
+# PICK PRIMARY (for compact/hourly/summary)
 # ==========================================================
 PREF_BAR = ["SJC (HCM)", "DOJI (HCM)", "PNJ (HCM)", "BTMC"]
 PREF_RING = ["DOJI (Nhẫn HTV)", "PNJ (Nhẫn 999.9)", "BTMC (Nhẫn 999.9)"]
@@ -557,13 +518,8 @@ def pick_primary(quotes: List[PriceQuote], pref: List[str]) -> Optional[PriceQuo
 # MESSAGES
 # ==========================================================
 ORDER = [
-    "SJC (HCM)",
-    "DOJI (HCM)",
-    "PNJ (HCM)",
-    "BTMC",
-    "DOJI (Nhẫn HTV)",
-    "PNJ (Nhẫn 999.9)",
-    "BTMC (Nhẫn 999.9)",
+    "SJC (HCM)", "DOJI (HCM)", "PNJ (HCM)", "BTMC",
+    "DOJI (Nhẫn HTV)", "PNJ (Nhẫn 999.9)", "BTMC (Nhẫn 999.9)"
 ]
 
 def sort_quotes(quotes: List[PriceQuote]) -> List[PriceQuote]:
@@ -572,24 +528,27 @@ def sort_quotes(quotes: List[PriceQuote]) -> List[PriceQuote]:
 
 def render_source_block(q: PriceQuote) -> str:
     updated = f"  <i>({q.updated})</i>" if q.updated else ""
-    msg = f"🏷️ <b>{q.source.upper()}</b>{updated}\n"
-    msg += "• <b>CHỈ</b>\n"
-    msg += f"  💰 <b>MUA</b>: <code>{fmt_vnd(q.buy_chi)}</code> đ/chỉ\n"
-    msg += f"  💵 <b>BÁN</b>: <code>{fmt_vnd(q.sell_chi)}</code> đ/chỉ\n"
-    msg += "• <b>LƯỢNG</b>\n"
-    msg += f"  💰 <b>MUA</b>: <code>{fmt_vnd(q.buy_luong)}</code> đ/lượng\n"
-    msg += f"  💵 <b>BÁN</b>: <code>{fmt_vnd(q.sell_luong)}</code> đ/lượng\n"
-    msg += f"🟦 <a href='{q.url}'>Nguồn</a>"
-    return msg
+    spread_chi = q.sell_chi - q.buy_chi
+    spread_luong = q.sell_luong - q.buy_luong
+
+    return (
+        f"🏷️ <b>{q.source.upper()}</b>{updated}\n"
+        f"• <b>CHỈ</b>\n"
+        f"  💰 <b>MUA</b>: <code>{fmt_vnd(q.buy_chi)}</code> đ/chỉ\n"
+        f"  💵 <b>BÁN</b>: <code>{fmt_vnd(q.sell_chi)}</code> đ/chỉ\n"
+        f"  📊 <b>CHÊNH</b>: <code>{fmt_vnd(spread_chi)}</code> đ/chỉ\n"
+        f"• <b>LƯỢNG</b>\n"
+        f"  💰 <b>MUA</b>: <code>{fmt_vnd(q.buy_luong)}</code> đ/lượng\n"
+        f"  💵 <b>BÁN</b>: <code>{fmt_vnd(q.sell_luong)}</code> đ/lượng\n"
+        f"  📊 <b>CHÊNH</b>: <code>{fmt_vnd(spread_luong)}</code> đ/lượng\n"
+        f"🟦 <a href='{q.url}'>Nguồn</a>"
+    )
 
 def build_instrument_message(title: str, icon: str, quotes: List[PriceQuote]) -> str:
     if not quotes:
-        return f"⚠️ <b>KHÔNG LẤY ĐƯỢC {title}</b>\nBấm <b>🔄 Làm mới</b> sau ít phút."
-
+        return f"⚠️ <b>KHÔNG LẤY ĐƯỢC {title}</b>\nBấm <b>🔄 Làm mới</b>."
     quotes = sort_quotes(quotes)
-    msg = f"{icon} <b>{title}</b>\n"
-    msg += f"🕒 <i>{fmt_dt()}</i>\n"
-    msg += "━━━━━━━━━━━━━━━━━━━━\n\n"
+    msg = f"{icon} <b>{title}</b>\n🕒 <i>{fmt_dt()}</i>\n━━━━━━━━━━━━━━━━━━━━\n\n"
     msg += "\n\n──────────────\n\n".join(render_source_block(q) for q in quotes)
     return msg
 
@@ -599,10 +558,10 @@ def msg_bar(quotes: List[PriceQuote]) -> str:
 def msg_ring(quotes: List[PriceQuote]) -> str:
     return build_instrument_message("VÀNG NHẪN 9999", "💍", quotes)
 
-def msg_all(allq: Dict[str, List[PriceQuote]]) -> str:
+def msg_all(allq: Dict) -> str:
     return msg_bar(allq.get(INSTR_BAR, [])) + "\n\n════════════════════\n\n" + msg_ring(allq.get(INSTR_RING, []))
 
-def msg_hourly_compact(allq: Dict[str, List[PriceQuote]]) -> str:
+def msg_hourly_compact(allq: Dict) -> str:
     bar_q = pick_primary(allq.get(INSTR_BAR, []), PREF_BAR)
     ring_q = pick_primary(allq.get(INSTR_RING, []), PREF_RING)
 
@@ -621,9 +580,399 @@ def msg_hourly_compact(allq: Dict[str, List[PriceQuote]]) -> str:
         msg += f"🟦 <a href='{ring_q.url}'>Nguồn</a>\n"
 
     if not bar_q and not ring_q:
-        msg += "\n⚠️ <b>Không lấy được dữ liệu</b> • bấm <b>🔄 Làm mới</b>."
+        msg += "\n⚠️ <b>Không lấy được dữ liệu</b>"
 
     return msg
 
-def msg_heartbeat() -> str:
-    uptime = (datetime.now() - bot_stats["start_time"]).
+# ==========================================================
+# DAILY STATS
+# ==========================================================
+def _ensure_day(state: Dict) -> Dict:
+    d = today_key()
+    if state.get("day", {}).get("date") != d:
+        state["day"] = {
+            "date": d,
+            "bar": {},
+            "ring": {},
+            "sent_open": False,
+            "sent_close": False,
+        }
+    return state
+
+def set_day_open(state: Dict, instr: str, q: PriceQuote) -> Dict:
+    state = _ensure_day(state)
+    key = "bar" if instr == INSTR_BAR else "ring"
+    box = state["day"].get(key, {})
+    if "open_sell" not in box:
+        box["open_buy"] = q.buy_luong
+        box["open_sell"] = q.sell_luong
+        box["open_at"] = fmt_dt()
+        box["high_sell"] = q.sell_luong
+        box["low_sell"] = q.sell_luong
+        state["day"][key] = box
+    return state
+
+def update_day_stats(state: Dict, instr: str, q: PriceQuote) -> Dict:
+    state = _ensure_day(state)
+    key = "bar" if instr == INSTR_BAR else "ring"
+    box = state["day"].get(key, {})
+
+    sell = q.sell_luong
+    if "high_sell" not in box or sell > box["high_sell"]:
+        box["high_sell"] = sell
+    if "low_sell" not in box or sell < box["low_sell"]:
+        box["low_sell"] = sell
+
+    box["close_buy"] = q.buy_luong
+    box["close_sell"] = q.sell_luong
+    box["close_at"] = fmt_dt()
+    state["day"][key] = box
+    return state
+
+def build_daily_open_message(allq: Dict) -> str:
+    bar_q = pick_primary(allq.get(INSTR_BAR, []), PREF_BAR)
+    ring_q = pick_primary(allq.get(INSTR_RING, []), PREF_RING)
+
+    msg = f"🌅 <b>TỔNG KẾT ĐẦU NGÀY</b>\n<i>{fmt_dt()}</i>\n━━━━━━━━━━━━━━━━━━━━\n"
+    if bar_q:
+        msg += f"\n🟡 <b>VÀNG MIẾNG</b> • <b>{bar_q.source}</b>\n"
+        msg += f"CHỈ:  💰 <b>MUA</b> <code>{fmt_vnd(bar_q.buy_chi)}</code> | 💵 <b>BÁN</b> <code>{fmt_vnd(bar_q.sell_chi)}</code>\n"
+        msg += f"LƯỢNG: 💰 <b>MUA</b> <code>{fmt_vnd(bar_q.buy_luong)}</code> | 💵 <b>BÁN</b> <code>{fmt_vnd(bar_q.sell_luong)}</code>\n"
+        msg += f"🟦 <a href='{bar_q.url}'>Nguồn</a>\n"
+
+    if ring_q:
+        msg += f"\n💍 <b>NHẪN 9999</b> • <b>{ring_q.source}</b>\n"
+        msg += f"CHỈ:  💰 <b>MUA</b> <code>{fmt_vnd(ring_q.buy_chi)}</code> | 💵 <b>BÁN</b> <code>{fmt_vnd(ring_q.sell_chi)}</code>\n"
+        msg += f"LƯỢNG: 💰 <b>MUA</b> <code>{fmt_vnd(ring_q.buy_luong)}</code> | 💵 <b>BÁN</b> <code>{fmt_vnd(ring_q.sell_luong)}</code>\n"
+        msg += f"🟦 <a href='{ring_q.url}'>Nguồn</a>\n"
+
+    if not bar_q and not ring_q:
+        msg += "\n⚠️ <b>Không lấy được dữ liệu</b>"
+
+    return msg
+
+def build_daily_close_message(state: Dict) -> str:
+    """
+    Tổng kết cuối ngày dựa trên state["day"] (open/high/low/close)
+    """
+    state = _ensure_day(state)
+    d = state["day"]
+    bar = d.get("bar", {})
+    ring = d.get("ring", {})
+
+    msg = f"🌙 <b>TỔNG KẾT CUỐI NGÀY</b>\n<i>{fmt_dt()}</i>\n━━━━━━━━━━━━━━━━━━━━\n"
+
+    def section(title: str, icon: str, box: Dict) -> str:
+        if not box:
+            return f"\n{icon} <b>{title}</b>\n⚠️ Không có dữ liệu trong ngày."
+        open_sell = box.get("open_sell")
+        close_sell = box.get("close_sell")
+        high_sell = box.get("high_sell")
+        low_sell = box.get("low_sell")
+
+        chg = None
+        if isinstance(open_sell, int) and isinstance(close_sell, int):
+            chg = close_sell - open_sell
+
+        s = f"\n{icon} <b>{title}</b>\n"
+        if open_sell:
+            s += f"• <b>MỞ CỬA</b>: <code>{fmt_vnd(open_sell)}</code> đ/lượng\n"
+        if high_sell:
+            s += f"• <b>CAO NHẤT</b>: <code>{fmt_vnd(high_sell)}</code> đ/lượng\n"
+        if low_sell:
+            s += f"• <b>THẤP NHẤT</b>: <code>{fmt_vnd(low_sell)}</code> đ/lượng\n"
+        if close_sell:
+            s += f"• <b>ĐÓNG CỬA</b>: <code>{fmt_vnd(close_sell)}</code> đ/lượng\n"
+        if chg is not None:
+            arrow = "📈" if chg > 0 else ("📉" if chg < 0 else "➖")
+            sign = "+" if chg > 0 else ""
+            s += f"• <b>BIẾN ĐỘNG</b>: {arrow} <code>{sign}{fmt_vnd(chg)}</code> đ/lượng\n"
+        return s
+
+    msg += section("VÀNG MIẾNG", "🟡", bar)
+    msg += section("NHẪN 9999", "💍", ring)
+
+    return msg
+
+# ==========================================================
+# BROADCAST
+# ==========================================================
+def broadcast(text: str, reply_markup: Optional[dict] = None):
+    subs = list_subscribers()
+    if not subs:
+        return
+    bad: List[int] = []
+    for cid in subs:
+        ok = tg_send(cid, text, reply_markup=reply_markup)
+        if not ok:
+            bad.append(cid)
+    if bad:
+        # disable bad cids
+        with _io_lock:
+            d = get_subs()
+            for cid in bad:
+                if str(cid) in d.get("subs", {}):
+                    d["subs"][str(cid)]["enabled"] = False
+            set_subs(d)
+
+# ==========================================================
+# SCHEDULER (hourly + alerts + daily)
+# ==========================================================
+def _within_window(target_hour: int, window_min: int) -> bool:
+    n = now_vn()
+    return (n.hour == target_hour) and (0 <= n.minute < window_min)
+
+def scheduler_loop():
+    log.info("🛡️ Scheduler started")
+    next_alert_ts = 0
+
+    while not shutdown_event.is_set():
+        try:
+            n = now_vn()
+            state = get_state()
+            state = _ensure_day(state)
+
+            # fetch for alerts periodically
+            if ALERTS_ENABLED and time.time() >= next_alert_ts:
+                allq = collect_all_quotes(force=True)
+                bar_primary = pick_primary(allq.get(INSTR_BAR, []), PREF_BAR)
+                ring_primary = pick_primary(allq.get(INSTR_RING, []), PREF_RING)
+
+                # set open if morning window and not set
+                if DAILY_SUMMARY_ENABLED and _within_window(DAILY_OPEN_HOUR, DAILY_WINDOW_MINUTES):
+                    if not state["day"].get("sent_open"):
+                        if bar_primary:
+                            state = set_day_open(state, INSTR_BAR, bar_primary)
+                        if ring_primary:
+                            state = set_day_open(state, INSTR_RING, ring_primary)
+
+                # update stats always if we have data
+                if bar_primary:
+                    state = update_day_stats(state, INSTR_BAR, bar_primary)
+                if ring_primary:
+                    state = update_day_stats(state, INSTR_RING, ring_primary)
+
+                # ALERTS by sell_luong
+                if ALERTS_ENABLED:
+                    last_bar_sell = int(state.get("last_bar_sell") or 0)
+                    last_ring_sell = int(state.get("last_ring_sell") or 0)
+
+                    if bar_primary:
+                        cur = bar_primary.sell_luong
+                        if last_bar_sell and abs(cur - last_bar_sell) >= THRESHOLD_BAR_SELL:
+                            arrow = "📈" if cur > last_bar_sell else "📉"
+                            diff = cur - last_bar_sell
+                            sign = "+" if diff > 0 else ""
+                            msg = (
+                                f"⚠️ {arrow} <b>CẢNH BÁO VÀNG MIẾNG</b>\n"
+                                f"<i>{fmt_dt()}</i>\n━━━━━━━━━━━━━━━━━━━━\n"
+                                f"💵 <b>BÁN</b>: <code>{fmt_vnd(cur)}</code> đ/lượng\n"
+                                f"📊 <b>THAY ĐỔI</b>: <code>{sign}{fmt_vnd(diff)}</code> đ/lượng\n"
+                                f"🟦 <a href='{bar_primary.url}'>Nguồn</a>"
+                            )
+                            broadcast(msg, reply_markup=kb_main())
+                        state["last_bar_sell"] = cur
+
+                    if ring_primary:
+                        cur = ring_primary.sell_luong
+                        if last_ring_sell and abs(cur - last_ring_sell) >= THRESHOLD_RING_SELL:
+                            arrow = "📈" if cur > last_ring_sell else "📉"
+                            diff = cur - last_ring_sell
+                            sign = "+" if diff > 0 else ""
+                            msg = (
+                                f"⚠️ {arrow} <b>CẢNH BÁO NHẪN 9999</b>\n"
+                                f"<i>{fmt_dt()}</i>\n━━━━━━━━━━━━━━━━━━━━\n"
+                                f"💵 <b>BÁN</b>: <code>{fmt_vnd(cur)}</code> đ/lượng\n"
+                                f"📊 <b>THAY ĐỔI</b>: <code>{sign}{fmt_vnd(diff)}</code> đ/lượng\n"
+                                f"🟦 <a href='{ring_primary.url}'>Nguồn</a>"
+                            )
+                            broadcast(msg, reply_markup=kb_main())
+                        state["last_ring_sell"] = cur
+
+                set_state(state)
+                next_alert_ts = time.time() + ALERT_POLL_SECONDS
+
+            # HOURLY (đầu giờ) – chống gửi trùng bằng hour_key
+            if HOURLY_ENABLED:
+                hk = hour_key()
+                if n.minute == 0 and state.get("last_hour_sent") != hk:
+                    allq = collect_all_quotes(force=True)
+                    broadcast(msg_hourly_compact(allq), reply_markup=kb_main())
+                    state["last_hour_sent"] = hk
+                    set_state(state)
+
+            # DAILY OPEN (08:00 window)
+            if DAILY_SUMMARY_ENABLED and _within_window(DAILY_OPEN_HOUR, DAILY_WINDOW_MINUTES):
+                state = get_state()
+                state = _ensure_day(state)
+                if not state["day"].get("sent_open"):
+                    allq = collect_all_quotes(force=True)
+                    bar_primary = pick_primary(allq.get(INSTR_BAR, []), PREF_BAR)
+                    ring_primary = pick_primary(allq.get(INSTR_RING, []), PREF_RING)
+                    if bar_primary:
+                        state = set_day_open(state, INSTR_BAR, bar_primary)
+                    if ring_primary:
+                        state = set_day_open(state, INSTR_RING, ring_primary)
+
+                    broadcast(build_daily_open_message(allq), reply_markup=kb_main())
+                    state["day"]["sent_open"] = True
+                    set_state(state)
+
+            # DAILY CLOSE (17:00 window)
+            if DAILY_SUMMARY_ENABLED and _within_window(DAILY_CLOSE_HOUR, DAILY_WINDOW_MINUTES):
+                state = get_state()
+                state = _ensure_day(state)
+                if not state["day"].get("sent_close"):
+                    broadcast(build_daily_close_message(state), reply_markup=kb_main())
+                    state["day"]["sent_close"] = True
+                    set_state(state)
+
+        except Exception as e:
+            log.exception(f"Scheduler error: {e}")
+
+        time.sleep(2)
+
+# ==========================================================
+# TELEGRAM UPDATES (buttons + commands)
+# ==========================================================
+def handle_updates():
+    log.info("📱 Updates handler started")
+    offset = 0
+
+    while not shutdown_event.is_set():
+        try:
+            d = tg_call(
+                "getUpdates",
+                params={"offset": offset + 1, "timeout": UPDATES_LONGPOLL},
+                read_timeout=UPDATES_LONGPOLL + 10,
+            )
+            if not d.get("ok"):
+                time.sleep(2)
+                continue
+
+            for upd in d.get("result", []):
+                offset = upd.get("update_id", offset)
+
+                # Button callbacks
+                if "callback_query" in upd:
+                    cq = upd["callback_query"]
+                    cid = cq.get("message", {}).get("chat", {}).get("id")
+                    action = (cq.get("data") or "").upper()
+
+                    if not cid:
+                        continue
+
+                    tg_answer_callback(cq["id"], "✅")
+                    subscribe(cid)
+
+                    allq = collect_all_quotes(force=(action in ("REFRESH",)))
+                    if action in ("BAR",):
+                        tg_send(cid, msg_bar(allq.get(INSTR_BAR, [])), reply_markup=kb_main())
+                    elif action in ("RING",):
+                        tg_send(cid, msg_ring(allq.get(INSTR_RING, [])), reply_markup=kb_main())
+                    else:  # ALL, REFRESH
+                        tg_send(cid, msg_all(allq), reply_markup=kb_main())
+                    continue
+
+                # Text messages / commands
+                msg = upd.get("message", {})
+                text = (msg.get("text") or "").strip()
+                if not text:
+                    continue
+
+                cid = msg["chat"]["id"]
+                cmd = text.split()[0].lower()
+
+                if cmd == "/start":
+                    subscribe(cid)
+                    tg_send(
+                        cid,
+                        "🤖 <b>GOLD BOT</b>\n"
+                        "✅ Đã bật theo dõi cho bạn.\n"
+                        "Bấm nút để xem giá 👇",
+                        reply_markup=kb_main(),
+                    )
+                    allq = collect_all_quotes(force=True)
+                    tg_send(cid, msg_all(allq), reply_markup=kb_main())
+
+                elif cmd in ("/stop", "/unsubscribe"):
+                    unsubscribe(cid)
+                    tg_send(cid, "🔕 <b>Đã tắt theo dõi</b>\nGõ /start để bật lại.")
+
+                elif cmd in ("/bar", "/mieng"):
+                    subscribe(cid)
+                    allq = collect_all_quotes(force=True)
+                    tg_send(cid, msg_bar(allq.get(INSTR_BAR, [])), reply_markup=kb_main())
+
+                elif cmd in ("/ring", "/nhan", "/9999"):
+                    subscribe(cid)
+                    allq = collect_all_quotes(force=True)
+                    tg_send(cid, msg_ring(allq.get(INSTR_RING, [])), reply_markup=kb_main())
+
+                elif cmd in ("/all", "/vang"):
+                    subscribe(cid)
+                    allq = collect_all_quotes(force=True)
+                    tg_send(cid, msg_all(allq), reply_markup=kb_main())
+
+                else:
+                    subscribe(cid)
+                    tg_send(cid, "Chọn loại vàng bằng nút bên dưới 👇", reply_markup=kb_main())
+
+        except Exception as e:
+            log.error(f"Updates loop error: {e}")
+            time.sleep(2)
+
+# ==========================================================
+# FLASK HEALTHCHECK (Render)
+# ==========================================================
+app = Flask(__name__)
+
+@app.route("/")
+def home():
+    return {
+        "status": "online",
+        "service": "Gold Bot",
+        "time": fmt_dt(),
+        "features": {
+            "hourly": HOURLY_ENABLED,
+            "alerts": ALERTS_ENABLED,
+            "daily_summary": DAILY_SUMMARY_ENABLED
+        }
+    }
+
+@app.route("/health")
+def health():
+    s = get_state()
+    return {"status": "healthy", "time": fmt_dt(), "state_keys": list(s.keys())}
+
+# ==========================================================
+# SHUTDOWN
+# ==========================================================
+def _handle_signal(signum, frame):
+    log.warning(f"Signal {signum} received. Shutting down...")
+    shutdown_event.set()
+
+signal.signal(signal.SIGTERM, _handle_signal)
+signal.signal(signal.SIGINT, _handle_signal)
+
+# ==========================================================
+# MAIN
+# ==========================================================
+if __name__ == "__main__":
+    log.info("🚀 Starting GOLD BOT on Render...")
+
+    me = tg_call("getMe", read_timeout=20)
+    if me.get("ok"):
+        log.info(f"✅ Telegram connected: @{me.get('result', {}).get('username')}")
+    else:
+        log.warning(f"⚠️ Telegram issue: {me.get('description')}")
+
+    # start background threads
+    t1 = threading.Thread(target=scheduler_loop, daemon=True)
+    t2 = threading.Thread(target=handle_updates, daemon=True)
+    t1.start()
+    t2.start()
+    log.info("✅ Scheduler + Updates started")
+
+    # Flask in main thread so Render sees PORT open
+    app.run(host="0.0.0.0", port=PORT, debug=False)
