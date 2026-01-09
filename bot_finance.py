@@ -18,9 +18,25 @@ from flask import Flask
 # ==========================================================
 # CONFIG
 # ==========================================================
-# Giữ nguyên token theo yêu cầu test (khuyến nghị đưa vào ENV khi chạy thật)
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "8086252593:AAHrzxIVxZ3J-P6R6_IfrM1tyNcthuKsroU")
 PORT = int(os.environ.get("PORT", 10000))
+
+# Self-ping configuration
+SELF_PING_INTERVAL_SEC = 240  # Ping mỗi 4 phút
+
+def get_render_url():
+    """Tự động lấy URL của service từ Render environment"""
+    if os.environ.get("RENDER_EXTERNAL_URL"):
+        return os.environ.get("RENDER_EXTERNAL_URL")
+    
+    service_name = os.environ.get("RENDER_SERVICE_NAME", "")
+    if service_name:
+        return f"https://{service_name}.onrender.com"
+    
+    # Fallback: nếu bạn biết URL cố định
+    return None  # Sẽ tự động disable self-ping nếu không có URL
+
+RENDER_EXTERNAL_URL = get_render_url()
 
 # Features
 HOURLY_ENABLED = True
@@ -30,14 +46,14 @@ DAILY_SUMMARY_ENABLED = True
 # Schedule (VN time)
 DAILY_OPEN_HOUR = 8
 DAILY_CLOSE_HOUR = 17
-DAILY_WINDOW_MINUTES = 5   # cho phép trễ 0-5 phút vẫn gửi
+DAILY_WINDOW_MINUTES = 5
 
 # Intervals
 ALERT_POLL_SECONDS = 180
 WEB_TIMEOUT = 25
 CACHE_TTL = 15
 
-# Thresholds (VND/lượng) – dùng giá BÁN để cảnh báo
+# Thresholds (VND/lượng)
 THRESHOLD_BAR_SELL = 800_000
 THRESHOLD_RING_SELL = 800_000
 
@@ -46,12 +62,12 @@ TG_CONNECT_TIMEOUT = 10
 TG_READ_TIMEOUT = 35
 UPDATES_LONGPOLL = 35
 
-# Storage (Render: muốn lưu bền qua restart cần Persistent Disk)
+# Storage
 SUBSCRIBERS_FILE = "gold_subscribers.json"
 STATE_FILE = "gold_state.json"
 
 # ==========================================================
-# TIMEZONE (no tzdata required)
+# TIMEZONE
 # ==========================================================
 try:
     from zoneinfo import ZoneInfo
@@ -89,6 +105,55 @@ log = logging.getLogger("GOLD_BOT")
 # GLOBALS
 # ==========================================================
 shutdown_event = threading.Event()
+
+# ==========================================================
+# SELF-PING KEEPER
+# ==========================================================
+class SelfPingKeeper:
+    """Keep-alive mechanism để giữ Render service hoạt động liên tục"""
+    def __init__(self, session: requests.Session):
+        self.session = session
+        self.url = RENDER_EXTERNAL_URL.rstrip('/') + '/ping' if RENDER_EXTERNAL_URL else None
+        self.ping_count = 0
+        self.fail_count = 0
+        
+    def ping_self(self):
+        """Ping chính service này để giữ nó hoạt động"""
+        if not self.url:
+            return
+            
+        try:
+            r = self.session.get(self.url, timeout=10)
+            if r.status_code == 200:
+                self.ping_count += 1
+                log.info("🏓 Self-ping OK (#%d)", self.ping_count)
+            else:
+                self.fail_count += 1
+                log.warning("⚠️ Self-ping failed: %d", r.status_code)
+        except Exception as e:
+            self.fail_count += 1
+            log.warning("⚠️ Self-ping error: %s", e)
+
+def run_self_pinger():
+    """Thread riêng để tự ping service"""
+    if not RENDER_EXTERNAL_URL:
+        log.warning("⚠️ Cannot detect service URL, self-ping disabled")
+        return
+    
+    session = requests.Session()
+    session.headers.update({'User-Agent': 'Gold-SelfPing/1.0'})
+    keeper = SelfPingKeeper(session)
+    
+    log.info("🏓 Self-ping keeper started")
+    log.info("🌐 Target URL: %s", RENDER_EXTERNAL_URL)
+    
+    while not shutdown_event.is_set():
+        try:
+            keeper.ping_self()
+            time.sleep(SELF_PING_INTERVAL_SEC)
+        except Exception as e:
+            log.exception("❌ Self-ping keeper error: %s", e)
+            time.sleep(30)
 
 # ==========================================================
 # HTTP SESSIONS
@@ -130,8 +195,8 @@ PNJ_API = "https://edge-api.pnj.io/ecom-frontend/v3/get-gold-price"
 PNJ_WEB = "https://www.giavang.pnj.com.vn/"
 BTMC_URL = "https://btmc.vn/"
 
-INSTR_BAR = "bar_sjc"      # vàng miếng SJC
-INSTR_RING = "ring_9999"   # nhẫn 9999/999.9
+INSTR_BAR = "bar_sjc"
+INSTR_RING = "ring_9999"
 
 @dataclass
 class PriceQuote:
@@ -244,7 +309,6 @@ def tg_call(method: str, *, params: Optional[Dict] = None, payload: Optional[Dic
             r = TG_HTTP.post(url, json=payload, params=params, timeout=timeout)
         else:
             r = TG_HTTP.get(url, params=params, timeout=timeout)
-        # Telegram có thể trả 200 nhưng ok:false → luôn parse json
         try:
             return r.json()
         except Exception:
@@ -295,14 +359,10 @@ def kb_main() -> dict:
 # FETCHERS
 # ==========================================================
 def fetch_sjc_bar_hcm() -> Optional[PriceQuote]:
-    """
-    SJC chính thức – bảng giá theo khu vực.
-    """
     try:
         r = WEB.get(SJC_URL, timeout=WEB_TIMEOUT)
         txt = strip_html(r.text)
 
-        # Tìm dòng HCM với 2 cột mua/bán dạng 156.100.000
         m = re.search(
             r"Hồ\s*Chí\s*Minh\s+(\d{1,3}(?:[,.]\d{3})+)\s+.*?\s+(\d{1,3}(?:[,.]\d{3})+)",
             txt, re.I
@@ -328,10 +388,6 @@ def fetch_sjc_bar_hcm() -> Optional[PriceQuote]:
         return None
 
 def fetch_doji_hcm() -> List[PriceQuote]:
-    """
-    DOJI – cố gắng parse khu vực HCM.
-    Giá thường dạng 15610 (=> 156.100.000) nên *10000 để ra VND/lượng.
-    """
     out: List[PriceQuote] = []
     try:
         r = WEB.get(DOJI_URL, timeout=WEB_TIMEOUT)
@@ -346,7 +402,6 @@ def fetch_doji_hcm() -> List[PriceQuote]:
         def to_luong(t: int) -> int:
             return t * 10000
 
-        # Vàng miếng SJC
         m_bar = re.search(r"SJC\s*-\s*Bán\s*Lẻ\s+(\d{4,6})\s+(\d{4,6})", section, re.I)
         if m_bar:
             buy_t = parse_num_token(m_bar.group(1))
@@ -356,7 +411,6 @@ def fetch_doji_hcm() -> List[PriceQuote]:
                 if is_reasonable_luong(buy) and is_reasonable_luong(sell):
                     out.append(PriceQuote("DOJI (HCM)", INSTR_BAR, buy, sell, updated, DOJI_URL))
 
-        # Nhẫn tròn 9999
         m_ring = re.search(r"Nhẫn\s*Tròn\s*9999.*?Bán\s*Lẻ\s+(\d{4,6})\s+(\d{4,6})", section, re.I)
         if m_ring:
             buy_t = parse_num_token(m_ring.group(1))
@@ -372,9 +426,6 @@ def fetch_doji_hcm() -> List[PriceQuote]:
     return out
 
 def fetch_pnj() -> List[PriceQuote]:
-    """
-    PNJ API – JSON.
-    """
     out: List[PriceQuote] = []
     try:
         r = WEB.get(PNJ_API, timeout=WEB_TIMEOUT)
@@ -390,7 +441,6 @@ def fetch_pnj() -> List[PriceQuote]:
             n = (name or "").lower()
             return any(k in n for k in ("tphcm", "tp.hcm", "hồ chí minh", "hcm"))
 
-        # Bar SJC tại HCM
         for loc in locations:
             if is_hcm(str(loc.get("name", ""))):
                 for gt in (loc.get("gold_type") or loc.get("goldTypes") or []):
@@ -403,7 +453,6 @@ def fetch_pnj() -> List[PriceQuote]:
                                 out.append(PriceQuote("PNJ (HCM)", INSTR_BAR, buy, sell, updated, PNJ_WEB))
                 break
 
-        # Ring 9999/999.9 (tìm rộng)
         ring_found = False
         for loc in locations:
             for gt in (loc.get("gold_type") or loc.get("goldTypes") or []):
@@ -426,10 +475,6 @@ def fetch_pnj() -> List[PriceQuote]:
     return out
 
 def fetch_btmc() -> List[PriceQuote]:
-    """
-    BTMC (Bảo Tín Minh Châu) – parse web.
-    Giá thường dạng 15610 → *10000 => 156.100.000
-    """
     out: List[PriceQuote] = []
     try:
         r = WEB.get(BTMC_URL, timeout=WEB_TIMEOUT)
@@ -500,7 +545,7 @@ def collect_all_quotes(force: bool = False) -> Dict[str, List[PriceQuote]]:
         return out
 
 # ==========================================================
-# PICK PRIMARY (for compact/hourly/summary)
+# PICK PRIMARY
 # ==========================================================
 PREF_BAR = ["SJC (HCM)", "DOJI (HCM)", "PNJ (HCM)", "BTMC"]
 PREF_RING = ["DOJI (Nhẫn HTV)", "PNJ (Nhẫn 999.9)", "BTMC (Nhẫn 999.9)"]
@@ -652,9 +697,6 @@ def build_daily_open_message(allq: Dict) -> str:
     return msg
 
 def build_daily_close_message(state: Dict) -> str:
-    """
-    Tổng kết cuối ngày dựa trên state["day"] (open/high/low/close)
-    """
     state = _ensure_day(state)
     d = state["day"]
     bar = d.get("bar", {})
@@ -707,7 +749,6 @@ def broadcast(text: str, reply_markup: Optional[dict] = None):
         if not ok:
             bad.append(cid)
     if bad:
-        # disable bad cids
         with _io_lock:
             d = get_subs()
             for cid in bad:
@@ -716,7 +757,7 @@ def broadcast(text: str, reply_markup: Optional[dict] = None):
             set_subs(d)
 
 # ==========================================================
-# SCHEDULER (hourly + alerts + daily)
+# SCHEDULER
 # ==========================================================
 def _within_window(target_hour: int, window_min: int) -> bool:
     n = now_vn()
@@ -732,13 +773,11 @@ def scheduler_loop():
             state = get_state()
             state = _ensure_day(state)
 
-            # fetch for alerts periodically
             if ALERTS_ENABLED and time.time() >= next_alert_ts:
                 allq = collect_all_quotes(force=True)
                 bar_primary = pick_primary(allq.get(INSTR_BAR, []), PREF_BAR)
                 ring_primary = pick_primary(allq.get(INSTR_RING, []), PREF_RING)
 
-                # set open if morning window and not set
                 if DAILY_SUMMARY_ENABLED and _within_window(DAILY_OPEN_HOUR, DAILY_WINDOW_MINUTES):
                     if not state["day"].get("sent_open"):
                         if bar_primary:
@@ -746,13 +785,11 @@ def scheduler_loop():
                         if ring_primary:
                             state = set_day_open(state, INSTR_RING, ring_primary)
 
-                # update stats always if we have data
                 if bar_primary:
                     state = update_day_stats(state, INSTR_BAR, bar_primary)
                 if ring_primary:
                     state = update_day_stats(state, INSTR_RING, ring_primary)
 
-                # ALERTS by sell_luong
                 if ALERTS_ENABLED:
                     last_bar_sell = int(state.get("last_bar_sell") or 0)
                     last_ring_sell = int(state.get("last_ring_sell") or 0)
@@ -792,7 +829,6 @@ def scheduler_loop():
                 set_state(state)
                 next_alert_ts = time.time() + ALERT_POLL_SECONDS
 
-            # HOURLY (đầu giờ) – chống gửi trùng bằng hour_key
             if HOURLY_ENABLED:
                 hk = hour_key()
                 if n.minute == 0 and state.get("last_hour_sent") != hk:
@@ -801,7 +837,6 @@ def scheduler_loop():
                     state["last_hour_sent"] = hk
                     set_state(state)
 
-            # DAILY OPEN (08:00 window)
             if DAILY_SUMMARY_ENABLED and _within_window(DAILY_OPEN_HOUR, DAILY_WINDOW_MINUTES):
                 state = get_state()
                 state = _ensure_day(state)
@@ -818,7 +853,6 @@ def scheduler_loop():
                     state["day"]["sent_open"] = True
                     set_state(state)
 
-            # DAILY CLOSE (17:00 window)
             if DAILY_SUMMARY_ENABLED and _within_window(DAILY_CLOSE_HOUR, DAILY_WINDOW_MINUTES):
                 state = get_state()
                 state = _ensure_day(state)
@@ -833,7 +867,7 @@ def scheduler_loop():
         time.sleep(2)
 
 # ==========================================================
-# TELEGRAM UPDATES (buttons + commands)
+# TELEGRAM UPDATES
 # ==========================================================
 def handle_updates():
     log.info("📱 Updates handler started")
@@ -853,7 +887,6 @@ def handle_updates():
             for upd in d.get("result", []):
                 offset = upd.get("update_id", offset)
 
-                # Button callbacks
                 if "callback_query" in upd:
                     cq = upd["callback_query"]
                     cid = cq.get("message", {}).get("chat", {}).get("id")
@@ -870,11 +903,10 @@ def handle_updates():
                         tg_send(cid, msg_bar(allq.get(INSTR_BAR, [])), reply_markup=kb_main())
                     elif action in ("RING",):
                         tg_send(cid, msg_ring(allq.get(INSTR_RING, [])), reply_markup=kb_main())
-                    else:  # ALL, REFRESH
+                    else:
                         tg_send(cid, msg_all(allq), reply_markup=kb_main())
                     continue
 
-                # Text messages / commands
                 msg = upd.get("message", {})
                 text = (msg.get("text") or "").strip()
                 if not text:
@@ -923,7 +955,7 @@ def handle_updates():
             time.sleep(2)
 
 # ==========================================================
-# FLASK HEALTHCHECK (Render)
+# FLASK HEALTHCHECK
 # ==========================================================
 app = Flask(__name__)
 
@@ -936,7 +968,8 @@ def home():
         "features": {
             "hourly": HOURLY_ENABLED,
             "alerts": ALERTS_ENABLED,
-            "daily_summary": DAILY_SUMMARY_ENABLED
+            "daily_summary": DAILY_SUMMARY_ENABLED,
+            "self_ping": RENDER_EXTERNAL_URL is not None
         }
     }
 
@@ -944,6 +977,10 @@ def home():
 def health():
     s = get_state()
     return {"status": "healthy", "time": fmt_dt(), "state_keys": list(s.keys())}
+
+@app.route("/ping")
+def ping():
+    return {"pong": fmt_dt()}
 
 # ==========================================================
 # SHUTDOWN
@@ -959,7 +996,10 @@ signal.signal(signal.SIGINT, _handle_signal)
 # MAIN
 # ==========================================================
 if __name__ == "__main__":
-    log.info("🚀 Starting GOLD BOT on Render...")
+    log.info("=" * 60)
+    log.info("🚀 GOLD BOT v2.0 (Continuous)")
+    log.info("=" * 60)
+    log.info("🌐 Service URL: %s", RENDER_EXTERNAL_URL or "Not detected")
 
     me = tg_call("getMe", read_timeout=20)
     if me.get("ok"):
@@ -967,12 +1007,18 @@ if __name__ == "__main__":
     else:
         log.warning(f"⚠️ Telegram issue: {me.get('description')}")
 
-    # start background threads
-    t1 = threading.Thread(target=scheduler_loop, daemon=True)
-    t2 = threading.Thread(target=handle_updates, daemon=True)
+    # Start self-ping keeper
+    pinger_thread = threading.Thread(target=run_self_pinger, daemon=True, name="SelfPingerThread")
+    pinger_thread.start()
+    log.info("✅ Self-ping keeper started")
+
+    # Start scheduler + updates
+    t1 = threading.Thread(target=scheduler_loop, daemon=True, name="SchedulerThread")
+    t2 = threading.Thread(target=handle_updates, daemon=True, name="UpdatesThread")
     t1.start()
     t2.start()
     log.info("✅ Scheduler + Updates started")
 
-    # Flask in main thread so Render sees PORT open
+    # Flask in main thread
+    log.info("🌐 Starting Flask on 0.0.0.0:%d", PORT)
     app.run(host="0.0.0.0", port=PORT, debug=False)
